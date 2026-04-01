@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Aloha Mini AR</title>
+    <style>
+        body { background: #222; color: white; font-family: sans-serif; text-align: center; margin-top: 10%; }
+        button { padding: 20px 40px; font-size: 24px; cursor: pointer; border-radius: 10px; background: #4CAF50; color: white; border: none; margin-bottom: 20px;}
+        #debug-log { background: #111; color: #ff5555; padding: 10px; font-family: monospace; text-align: left; width: 80%; margin: 0 auto; height: 300px; overflow-y: auto; border: 1px solid #444;}
+    </style>
+</head>
+<body>
+    <h1>Aloha Mini AR Teleop</h1>
+    <button id="vr-btn">Enter AR (Passthrough)</button>
+    <div id="debug-log">System Log:<br></div>
+
+    <script>
+        function log(msg) { document.getElementById('debug-log').innerHTML += msg + "<br>"; }
+
+        const ws = new WebSocket('ws://localhost:8765');
+        ws.onopen = () => log("✅ WebSocket Connected to Alienware!");
+
+        const vrBtn = document.getElementById('vr-btn');
+        let xrSession = null;
+
+        if (navigator.xr) {
+            navigator.xr.isSessionSupported('immersive-ar').then((supported) => {
+                if (supported) {
+                    vrBtn.addEventListener('click', () => {
+                        if (!xrSession) navigator.xr.requestSession('immersive-ar').then(onSessionStarted);
+                        else xrSession.end();
+                    });
+                }
+            });
+        }
+
+        function onSessionStarted(session) {
+            xrSession = session;
+            vrBtn.innerText = "Exit AR";
+            session.addEventListener('end', () => { xrSession = null; vrBtn.innerText = "Enter AR"; });
+            
+            let canvas = document.createElement('canvas');
+            let gl = canvas.getContext('webgl', { xrCompatible: true });
+            session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+
+            session.requestReferenceSpace('local').then((refSpace) => {
+                session.requestAnimationFrame((time, frame) => onXRFrame(time, frame, refSpace));
+            });
+        }
+
+        function onXRFrame(time, frame, refSpace) {
+            let session = frame.session;
+            session.requestAnimationFrame((t, f) => onXRFrame(t, f, refSpace));
+
+            let telemetry = { 
+                leftJoy: {x: 0, y: 0}, rightJoy: {x: 0, y: 0},
+                leftBtns: {trigger: 0, grip: 0, clutch: 0}, 
+                rightBtns: {trigger: 0, grip: 0, clutch: 0},
+                leftPose: {x: 0, y: 0, z: 0}, rightPose: {x: 0, y: 0, z: 0}
+            };
+
+            if (session.inputSources) {
+                for (let source of session.inputSources) {
+                    if (source.gamepad && source.gamepad.axes.length >= 4) {
+                        let joyX = source.gamepad.axes[2] || 0;
+                        let joyY = source.gamepad.axes[3] || 0;
+                        let trigger = source.gamepad.buttons[0]?.value || 0;
+                        let grip = source.gamepad.buttons[1]?.value || 0;
+                        
+                        // Button 4 is usually the A button (Right) or X button (Left)
+                        let clutch = source.gamepad.buttons[4]?.pressed ? 1 : 0; 
+
+                        // Extract 3D Position in meters!
+                        let poseX = 0, poseY = 0, poseZ = 0;
+                        if (source.gripSpace) {
+                            let pose = frame.getPose(source.gripSpace, refSpace);
+                            if (pose) {
+                                poseX = pose.transform.position.x;
+                                poseY = pose.transform.position.y;
+                                poseZ = pose.transform.position.z;
+                            }
+                        }
+
+                        if (Math.abs(joyX) < 0.05) joyX = 0;
+                        if (Math.abs(joyY) < 0.05) joyY = 0;
+
+                        if (source.handedness === 'left') {
+                            telemetry.leftJoy = { x: joyX, y: joyY };
+                            telemetry.leftBtns = { trigger: trigger, grip: grip, clutch: clutch };
+                            telemetry.leftPose = { x: poseX, y: poseY, z: poseZ };
+                        } else if (source.handedness === 'right') {
+                            telemetry.rightJoy = { x: joyX, y: joyY };
+                            telemetry.rightBtns = { trigger: trigger, grip: grip, clutch: clutch };
+                            telemetry.rightPose = { x: poseX, y: poseY, z: poseZ };
+                        }
+                    }
+                }
+            }
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(telemetry));
+        }
+    </script>
+</body>
+</html>
