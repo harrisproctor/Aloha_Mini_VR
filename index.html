@@ -14,14 +14,196 @@
     <div id="debug-log">System Log:<br></div>
 
     <script>
-        function log(msg) { document.getElementById('debug-log').innerHTML += msg + "<br>"; }
+        function log(msg) {
+            const el = document.getElementById('debug-log');
+            el.innerHTML += msg + "<br>";
+            el.scrollTop = el.scrollHeight;
+        }
 
+        // Latest base64 JPEG data-URLs per camera (null = no frame yet)
+        const camFrames = [null, null, null, null];
+
+        // Single WebSocket — receives camera pushes from server, sends controller telemetry
         const ws = new WebSocket('ws://localhost:8765');
-        ws.onopen = () => log("✅ WebSocket Connected to Alienware!");
+        ws.onopen  = () => log("✅ WebSocket connected");
+        ws.onerror = () => log("❌ WebSocket error");
+        ws.onmessage = (event) => {
+            const data = JSON.parse(event.data);
+            if (data.cameras) {
+                for (let i = 0; i < 4; i++) {
+                    if (data.cameras[`cam${i}`])
+                        camFrames[i] = 'data:image/jpeg;base64,' + data.cameras[`cam${i}`];
+                }
+            }
+        };
 
+        // --- XR / GL STATE ---
         const vrBtn = document.getElementById('vr-btn');
         let xrSession = null;
+        let gl = null;
+        let glProg = null;
+        let glLocs = {};
+        let quadVBO = null, quadIBO = null;
+        let camTextures = [];
+        // One Image per camera for async decode
+        const camImgs = Array.from({length: 4}, () => new Image());
 
+        // 4 panel world positions: upside-down T — 3 on bottom row, 1 centred on top
+        // [x (left+/right-), y (up), z (forward = negative)]
+        const PANEL_W  = 0.60;   // metres  (4:3 matches 320×240 source)
+        const PANEL_H  = 0.45;
+        const PANELS = [
+            [-0.64, -0.25, -1.4],  // cam0: bottom-left
+            [ 0.64, -0.25, -1.4],  // cam1: bottom-right
+            [ 0.00,  0.25, -1.4],  // cam2: top-middle (lone panel)
+            [ 0.00, -0.25, -1.4],  // cam3: bottom-middle
+        ];
+
+        // --- SHADERS ---
+        const VS = `
+            attribute vec3 aPos;
+            attribute vec2 aUV;
+            uniform mat4 uMVP;
+            varying highp vec2 vUV;
+            void main() {
+                gl_Position = uMVP * vec4(aPos, 1.0);
+                vUV = aUV;
+            }
+        `;
+        const FS = `
+            precision mediump float;
+            varying highp vec2 vUV;
+            uniform sampler2D uTex;
+            void main() {
+                gl_FragColor = texture2D(uTex, vUV);
+            }
+        `;
+
+        function compileShader(gl, src, type) {
+            const s = gl.createShader(type);
+            gl.shaderSource(s, src);
+            gl.compileShader(s);
+            if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+                log("Shader error: " + gl.getShaderInfoLog(s));
+            return s;
+        }
+
+        function initGL(gl) {
+            const prog = gl.createProgram();
+            gl.attachShader(prog, compileShader(gl, VS, gl.VERTEX_SHADER));
+            gl.attachShader(prog, compileShader(gl, FS, gl.FRAGMENT_SHADER));
+            gl.linkProgram(prog);
+            if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+                log("Program link error: " + gl.getProgramInfoLog(prog));
+            glProg = prog;
+            gl.useProgram(glProg);
+
+            // Cache attribute / uniform locations
+            glLocs.aPos = gl.getAttribLocation(glProg, 'aPos');
+            glLocs.aUV  = gl.getAttribLocation(glProg, 'aUV');
+            glLocs.uMVP = gl.getUniformLocation(glProg, 'uMVP');
+            glLocs.uTex = gl.getUniformLocation(glProg, 'uTex');
+
+            // Quad: 4 verts (x,y,z, u,v), 2 triangles — centred at origin in model space
+            const hw = PANEL_W / 2, hh = PANEL_H / 2;
+            const verts = new Float32Array([
+                -hw,  hh, 0,  0, 0,
+                 hw,  hh, 0,  1, 0,
+                -hw, -hh, 0,  0, 1,
+                 hw, -hh, 0,  1, 1,
+            ]);
+            const idx = new Uint16Array([0, 2, 1,  1, 2, 3]);
+
+            quadVBO = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
+            gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+
+            quadIBO = gl.createBuffer();
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, quadIBO);
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+
+            // Placeholder textures (grey 1×1 pixel)
+            camTextures = [];
+            for (let i = 0; i < 4; i++) {
+                const tex = gl.createTexture();
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+                              new Uint8Array([80, 80, 80, 255]));
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                camTextures.push(tex);
+            }
+            log("✅ WebGL camera panels ready");
+        }
+
+        // Column-major mat4 multiply: C = A * B
+        function mat4Mul(a, b) {
+            const o = new Float32Array(16);
+            for (let r = 0; r < 4; r++)
+                for (let c = 0; c < 4; c++) {
+                    let s = 0;
+                    for (let k = 0; k < 4; k++) s += a[r + k*4] * b[k + c*4];
+                    o[r + c*4] = s;
+                }
+            return o;
+        }
+
+        // Column-major translation matrix
+        function transMat(tx, ty, tz) {
+            return new Float32Array([
+                1, 0, 0, 0,
+                0, 1, 0, 0,
+                0, 0, 1, 0,
+                tx, ty, tz, 1
+            ]);
+        }
+
+        // Track which src is already uploaded to avoid redundant texImage2D calls
+        const uploadedSrcs = [null, null, null, null];
+
+        // Step 1 (any time): kick off Image decode for new frames
+        function decodeNewFrames() {
+            for (let i = 0; i < 4; i++) {
+                if (camFrames[i] && camImgs[i].src !== camFrames[i])
+                    camImgs[i].src = camFrames[i];
+            }
+        }
+
+        // Step 2 (inside rAF, GL context active): upload decoded images to GPU
+        function uploadDecodedTextures() {
+            for (let i = 0; i < 4; i++) {
+                if (camImgs[i].complete && camImgs[i].naturalWidth > 0
+                        && camImgs[i].src !== uploadedSrcs[i]) {
+                    gl.bindTexture(gl.TEXTURE_2D, camTextures[i]);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, camImgs[i]);
+                    uploadedSrcs[i] = camImgs[i].src;
+                }
+            }
+        }
+
+        function drawPanels(viewProj) {
+            gl.useProgram(glProg);
+            gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, quadIBO);
+            gl.enableVertexAttribArray(glLocs.aPos);
+            gl.enableVertexAttribArray(glLocs.aUV);
+            gl.vertexAttribPointer(glLocs.aPos, 3, gl.FLOAT, false, 20, 0);
+            gl.vertexAttribPointer(glLocs.aUV,  2, gl.FLOAT, false, 20, 12);
+            gl.uniform1i(glLocs.uTex, 0);
+            gl.activeTexture(gl.TEXTURE0);
+
+            for (let i = 0; i < 4; i++) {
+                const [tx, ty, tz] = PANELS[i];
+                const mvp = mat4Mul(viewProj, transMat(tx, ty, tz));
+                gl.uniformMatrix4fv(glLocs.uMVP, false, mvp);
+                gl.bindTexture(gl.TEXTURE_2D, camTextures[i]);
+                gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+            }
+        }
+
+        // --- XR SETUP ---
         if (navigator.xr) {
             navigator.xr.isSessionSupported('immersive-ar').then((supported) => {
                 if (supported) {
@@ -29,54 +211,98 @@
                         if (!xrSession) navigator.xr.requestSession('immersive-ar').then(onSessionStarted);
                         else xrSession.end();
                     });
+                } else {
+                    log("⚠️ immersive-ar not supported");
                 }
             });
+        } else {
+            log("⚠️ WebXR not available");
         }
 
         function onSessionStarted(session) {
             xrSession = session;
             vrBtn.innerText = "Exit AR";
-            session.addEventListener('end', () => { xrSession = null; vrBtn.innerText = "Enter AR"; });
-            
-            let canvas = document.createElement('canvas');
-            let gl = canvas.getContext('webgl', { xrCompatible: true });
+            session.addEventListener('end', () => {
+                xrSession = null;
+                gl = null;
+                vrBtn.innerText = "Enter AR (Passthrough)";
+            });
+
+            const canvas = document.createElement('canvas');
+            gl = canvas.getContext('webgl', { xrCompatible: true, alpha: true, premultipliedAlpha: false });
             session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
 
+            initGL(gl);
+
             session.requestReferenceSpace('local').then((refSpace) => {
-                session.requestAnimationFrame((time, frame) => onXRFrame(time, frame, refSpace));
+                session.requestAnimationFrame((t, f) => onXRFrame(t, f, refSpace));
             });
         }
 
         function onXRFrame(time, frame, refSpace) {
-            let session = frame.session;
+            const session = frame.session;
             session.requestAnimationFrame((t, f) => onXRFrame(t, f, refSpace));
 
-            let telemetry = { 
-                leftJoy: {x: 0, y: 0}, rightJoy: {x: 0, y: 0},
-                leftBtns: {trigger: 0, grip: 0, clutch: 0}, 
-                rightBtns: {trigger: 0, grip: 0, clutch: 0},
-                leftPose: {x: 0, y: 0, z: 0}, rightPose: {x: 0, y: 0, z: 0}
+            decodeNewFrames();
+
+            // Headset yaw for robot drive orientation
+            let headYaw = 0;
+            const viewerPose = frame.getViewerPose(refSpace);
+            if (viewerPose) {
+                const {x, y, z, w} = viewerPose.transform.orientation;
+                headYaw = Math.atan2(2*(w*y + x*z), 1 - 2*(y*y + z*z));
+            }
+
+            // Render camera panels into XR framebuffer
+            const glLayer = session.renderState.baseLayer;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, glLayer.framebuffer);
+            gl.clearColor(0, 0, 0, 0);   // transparent = passthrough shows through
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            gl.enable(gl.DEPTH_TEST);
+
+            uploadDecodedTextures();   // GL context is active here — safe to upload
+
+            if (viewerPose) {
+                for (const view of viewerPose.views) {
+                    const vp = glLayer.getViewport(view);
+                    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+                    const viewProj = mat4Mul(view.projectionMatrix, view.transform.inverse.matrix);
+                    drawPanels(viewProj);
+                }
+            }
+
+            // --- CONTROLLER TELEMETRY (unchanged) ---
+            const telemetry = {
+                leftJoy:  {x: 0, y: 0}, rightJoy:  {x: 0, y: 0},
+                leftBtns: {trigger: 0, grip: 0, clutch: 0, reset: 0},
+                rightBtns:{trigger: 0, grip: 0, clutch: 0, reset: 0},
+                leftPose: {x: 0, y: 0, z: 0}, rightPose:{x: 0, y: 0, z: 0},
+                leftOri:  {x: 0, y: 0, z: 0, w: 1}, rightOri:{x: 0, y: 0, z: 0, w: 1},
+                headYaw: headYaw
             };
 
             if (session.inputSources) {
-                for (let source of session.inputSources) {
+                for (const source of session.inputSources) {
                     if (source.gamepad && source.gamepad.axes.length >= 4) {
                         let joyX = source.gamepad.axes[2] || 0;
                         let joyY = source.gamepad.axes[3] || 0;
                         let trigger = source.gamepad.buttons[0]?.value || 0;
-                        let grip = source.gamepad.buttons[1]?.value || 0;
-                        
-                        // Button 4 is usually the A button (Right) or X button (Left)
-                        let clutch = source.gamepad.buttons[4]?.pressed ? 1 : 0; 
+                        let grip    = source.gamepad.buttons[1]?.value || 0;
+                        let clutch  = source.gamepad.buttons[4]?.pressed ? 1 : 0;
+                        let reset   = source.gamepad.buttons[5]?.pressed ? 1 : 0;
 
-                        // Extract 3D Position in meters!
                         let poseX = 0, poseY = 0, poseZ = 0;
+                        let oriX = 0, oriY = 0, oriZ = 0, oriW = 1;
                         if (source.gripSpace) {
-                            let pose = frame.getPose(source.gripSpace, refSpace);
+                            const pose = frame.getPose(source.gripSpace, refSpace);
                             if (pose) {
                                 poseX = pose.transform.position.x;
                                 poseY = pose.transform.position.y;
                                 poseZ = pose.transform.position.z;
+                                oriX  = pose.transform.orientation.x;
+                                oriY  = pose.transform.orientation.y;
+                                oriZ  = pose.transform.orientation.z;
+                                oriW  = pose.transform.orientation.w;
                             }
                         }
 
@@ -84,13 +310,15 @@
                         if (Math.abs(joyY) < 0.05) joyY = 0;
 
                         if (source.handedness === 'left') {
-                            telemetry.leftJoy = { x: joyX, y: joyY };
-                            telemetry.leftBtns = { trigger: trigger, grip: grip, clutch: clutch };
-                            telemetry.leftPose = { x: poseX, y: poseY, z: poseZ };
+                            telemetry.leftJoy  = {x: joyX, y: joyY};
+                            telemetry.leftBtns = {trigger, grip, clutch, reset};
+                            telemetry.leftPose = {x: poseX, y: poseY, z: poseZ};
+                            telemetry.leftOri  = {x: oriX, y: oriY, z: oriZ, w: oriW};
                         } else if (source.handedness === 'right') {
-                            telemetry.rightJoy = { x: joyX, y: joyY };
-                            telemetry.rightBtns = { trigger: trigger, grip: grip, clutch: clutch };
-                            telemetry.rightPose = { x: poseX, y: poseY, z: poseZ };
+                            telemetry.rightJoy  = {x: joyX, y: joyY};
+                            telemetry.rightBtns = {trigger, grip, clutch, reset};
+                            telemetry.rightPose = {x: poseX, y: poseY, z: poseZ};
+                            telemetry.rightOri  = {x: oriX, y: oriY, z: oriZ, w: oriW};
                         }
                     }
                 }
